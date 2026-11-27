@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         مترجم المانجا للعربي
 // @namespace    abdo.manga.arabic
-// @version      1.3.0
+// @version      1.4.0
 // @updateURL    https://raw.githubusercontent.com/asdoabdo/manga-ar/main/manga-ar.user.js
 // @downloadURL  https://raw.githubusercontent.com/asdoabdo/manga-ar/main/manga-ar.user.js
 // @description  يترجم الكلام اللي جوه صور المانجا والويبتون للعربي ويكتبه فوق مكانه في الصفحة، باستخدام Gemini
@@ -42,6 +42,8 @@
     set model(v) { GM_setValue('model', (v || 'auto').trim() || 'auto'); },
     get sfx() { return GM_getValue('sfx', true); },
     set sfx(v) { GM_setValue('sfx', !!v); },
+    get quality() { return GM_getValue('quality', 'fast'); },   // fast = Lite بس (سريع)، high = Flash الأول وبعدين Lite (أبطأ)
+    set quality(v) { GM_setValue('quality', v); },
     get sites() { return GM_getValue('sites', {}); },
     set sites(v) { GM_setValue('sites', v); },
   };
@@ -130,6 +132,11 @@
     }
   }
 
+  // عدّاد الطلبات: الحصة المجانية بتتجدد نص الليل بتوقيت كاليفورنيا (حوالي 10 الصبح في مصر)
+  function quotaDay() { return new Date(Date.now() - 8 * 3600e3).toISOString().slice(0, 10); }
+  function usage() { const u = GM_getValue('usage', {}); return u.day === quotaDay() ? u : { day: quotaDay(), n: 0, byModel: {} }; }
+  function countRequest(model) { const u = usage(); u.n++; u.byModel[model] = (u.byModel[model] || 0) + 1; GM_setValue('usage', u); }
+
   /* ------------------------------------------------------------------ */
   /*  اختيار موديل Gemini                                                */
   /* ------------------------------------------------------------------ */
@@ -150,9 +157,10 @@
       const full = names.filter((n) => !/lite/.test(n)).sort((a, b) => score(b) - score(a));
       const lite = names.filter((n) => /lite/.test(n)).sort((a, b) => score(b) - score(a));
       // المجاني: Flash-Lite بيسمح بـ 500 طلب في اليوم، وFlash العادي 20 بس، فنبدأ بـ Lite
-      modelList = lite.concat(full);
+      // عالية: Flash الأول (20 طلب في اليوم = 20 فصل)، ولما يخلص نكمّل بـ Lite (500 في اليوم)
+      modelList = S.quality === 'fast' ? lite : full.concat(lite);
     } catch (e) { /* هنستخدم الافتراضي */ }
-    if (!modelList || !modelList.length) modelList = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.8-flash'];
+    if (!modelList || !modelList.length) modelList = S.quality === 'fast' ? ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'] : ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
     return modelList;
   }
 
@@ -213,6 +221,7 @@ Answer ONLY with JSON: {"images":[{"n":1,"items":[...]},{"n":2,"items":[...]}],"
     while (true) {
       const model = models[Math.min(modelIdx, models.length - 1)];
       await rateGate();
+      countRequest(model);
       const r = await gmRequest({
         method: 'POST',
         url: `${API}/models/${model}:generateContent`,
@@ -232,6 +241,7 @@ Answer ONLY with JSON: {"images":[{"n":1,"items":[...]},{"n":2,"items":[...]}],"
       const modelProblem = r.status === 404 || (r.status === 400 && /model|not supported|not found/i.test(msg)) || daily;
       if (modelProblem && S.model === 'auto' && modelIdx < models.length - 1) { modelIdx++; continue; }
       if (daily) throw new Error('خلصت الحصة المجانية النهارده. بتتجدد الساعة 10 الصبح بتوقيت مصر تقريبًا.');
+      if (r.status === 503 && tries >= 1 && S.model === 'auto' && modelIdx < models.length - 1) { modelIdx++; tries = 0; continue; }   // الموديل زحمة: نجرب اللي بعده
       if ((r.status === 429 || r.status >= 500) && tries < 6) {
         tries++;
         const m = msg.match(/retryDelay"?\s*:\s*"?(\d+)/i);
@@ -270,6 +280,17 @@ Answer ONLY with JSON: {"images":[{"n":1,"items":[...]},{"n":2,"items":[...]}],"
     return createImageBitmap(blob);
   }
 
+  function isBlank(c) {
+    const t = document.createElement('canvas');
+    t.width = 48; t.height = Math.max(8, Math.round(48 * c.height / c.width));
+    const g = t.getContext('2d');
+    g.drawImage(c, 0, 0, t.width, t.height);
+    const d = g.getImageData(0, 0, t.width, t.height).data;
+    let min = 255, max = 0;
+    for (let i = 0; i < d.length; i += 4) { const v = (d[i] + d[i + 1] + d[i + 2]) / 3; if (v < min) min = v; if (v > max) max = v; }
+    return max - min < 18;
+  }
+
   async function sliceBitmap(bmp) {
     const W = bmp.width, H = bmp.height;
     const s = Math.min(1, MAX_W / W);
@@ -281,8 +302,12 @@ Answer ONLY with JSON: {"images":[{"n":1,"items":[...]},{"n":2,"items":[...]}],"
       const c = document.createElement('canvas');
       c.width = Math.round(W * s); c.height = Math.round(h * s);
       c.getContext('2d').drawImage(bmp, 0, y, W, h, 0, 0, c.width, c.height);
-      const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.85));
-      slices.push({ y, h, b64: await blobToBase64(blob) });
+      // الأجزاء الفاضية (لون واحد تقريبًا) مش بنبعتها، توفيرًا للحصة
+      if (isBlank(c)) { slices.push({ y, h, b64: null }); }
+      else {
+        const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.82));
+        slices.push({ y, h, b64: await blobToBase64(blob) });
+      }
       if (y + h >= H) break;
       y += sliceH - OVERLAP;
     }
@@ -466,13 +491,16 @@ Answer ONLY with JSON: {"images":[{"n":1,"items":[...]},{"n":2,"items":[...]}],"
           img.dataset.mtarKey = key;
           const cached = cacheGet(key);
           if (cached) {
+            img.dataset.mtarDone = '1';
             if (cached.length) renderOverlay(img, cached);
             pending--; updateBtn();
             continue;
           }
           const { W, H, slices } = await sliceBitmap(bmp);
-          const st = { img, key, W, H, slices, items: [], left: slices.length, failed: false };
-          slices.forEach((sl, i) => sliceQueue.push({ st, i }));
+          const real = slices.map((sl, i) => i).filter((i) => slices[i].b64);
+          const st = { img, key, W, H, slices, items: [], left: real.length, failed: false };
+          if (!real.length) { img.dataset.mtarDone = '1'; cacheSet(key, []); pending--; updateBtn(); continue; }
+          real.forEach((i) => sliceQueue.push({ st, i }));
         } catch (e) {
           failImage(img, e.message);
         }
@@ -506,6 +534,7 @@ Answer ONLY with JSON: {"images":[{"n":1,"items":[...]},{"n":2,"items":[...]}],"
             while (recentLines.length > 30) recentLines.shift();
             if (st.items.length) renderOverlay(st.img, st.items);   // نعرض الترجمة أول بأول
             if (--st.left === 0) {
+              st.img.dataset.mtarDone = '1';
               cacheSet(st.key, st.items);
               done++; pending--;
               if (lastError && !/الحصة/.test(lastError)) lastError = '';
@@ -558,25 +587,45 @@ Answer ONLY with JSON: {"images":[{"n":1,"items":[...]},{"n":2,"items":[...]}],"
 
   const docTop = (el) => el.getBoundingClientRect().top + scrollY;
 
-  // لمّا تدوس «ع»: نلم كل صور الفصل بالترتيب ونترجمها
-  async function translateAll() {
-    enabled = true;
-    lastError = '';
-    mount(); updateBtn();
-    const imgs = [...document.images];
-    // نحاول نحمّل الصور اللي لسه ماحمّلتش
-    imgs.forEach((i) => { if (i.loading === 'lazy') i.loading = 'eager'; });
-    const waiting = imgs.filter((i) => !i.complete);
+  // بننزل في الصفحة بنفسنا عشان الصور اللي بتحمّل وانت بتنزل (lazy) تحمّل، وبعدين نرجعك مكانك
+  async function loadWholePage() {
+    const start = scrollY;
+    document.querySelectorAll('img[loading="lazy"]').forEach((i) => { i.loading = 'eager'; });
+    btn.querySelector('.n').textContent = '⇣';
+    let last = -1, same = 0;
+    for (let k = 0; k < 400; k++) {
+      scrollBy(0, innerHeight * 0.9);
+      await sleep(180);
+      const h = document.documentElement.scrollHeight;
+      if (scrollY + innerHeight >= h - 5) { if (h === last && ++same >= 3) break; } else same = 0;
+      last = h;
+    }
+    const waiting = [...document.images].filter((i) => !i.complete);
     if (waiting.length) {
-      btn.querySelector('.n').textContent = '…';
       await Promise.race([
         Promise.all(waiting.map((i) => new Promise((r) => { i.addEventListener('load', r, { once: true }); i.addEventListener('error', r, { once: true }); }))),
-        sleep(6000),
+        sleep(8000),
       ]);
     }
-    const list = imgs.filter((i) => i.isConnected && i.complete && i.naturalWidth && isPage(i)).sort((a, b) => docTop(a) - docTop(b));
+    scrollTo(0, start);
+    await sleep(150);
+  }
+
+  // لمّا تدوس «ع»: نحمّل الفصل كله، ونلم كل صوره بالترتيب ونترجمها
+  async function translateAll() {
+    lastError = '';
+    mount();
+    const pageImgs = () => [...document.images].filter((i) => i.isConnected && i.complete && i.naturalWidth && isPage(i));
+    // لو كل الصور اللي ظاهرة متترجمة خلاص: الدوسة تخفي/تظهر الترجمة
+    const now = pageImgs();
+    if (overlays.size && now.length && now.every((i) => overlays.has(i) || (i.dataset.mtarDone === '1')) && !(pending > 0)) {
+      enabled = !enabled; updateBtn(); positionAll(); return;
+    }
+    enabled = true; updateBtn();
+    await loadWholePage();
+    const list = pageImgs().sort((a, b) => docTop(a) - docTop(b));
     if (!list.length) {
-      lastError = 'مفيش صور مانجا ظاهرة. انزل لآخر الفصل عشان الصور تحمّل وبعدين دوس «ع» تاني.';
+      lastError = 'مفيش صور مانجا في الصفحة دي.';
       updateBtn(true);
       return;
     }
@@ -628,20 +677,29 @@ Answer ONLY with JSON: {"images":[{"n":1,"items":[...]},{"n":2,"items":[...]}],"
         <option value="fusha">فصحى بسيطة</option>
         <option value="egy">عامية مصرية</option>
       </select>
+      <label>الجودة</label>
+      <select id="mtar-q">
+        <option value="fast">سريعة (حوالي 15-30 ثانية للفصل، 500 فصل في اليوم)</option>
+        <option value="high">عالية (أبطأ، دقيقة لـ 2 للفصل، 20 فصل في اليوم وبعدها سريعة لوحدها)</option>
+      </select>
       <label style="display:flex;gap:8px;align-items:center"><input id="mtar-sfx" type="checkbox" style="width:auto"> ترجم المؤثرات الصوتية (BOOM، CRASH...)</label>
       <label>الموديل</label>
       <input id="mtar-model" placeholder="auto">
       <div class="hint">سيبه auto وهو يختار أحسن موديل Flash متاح ليك. الموديل الحالي: <span id="mtar-cur">—</span></div>
+      <div class="hint" id="mtar-usage"></div>
       <div class="err" id="mtar-err"></div>
       <div class="row"><button class="p" id="mtar-save">حفظ</button><button id="mtar-close">قفل</button></div>
       <div class="row"><button id="mtar-hide">${enabled ? 'اخفي الترجمة' : 'اظهر الترجمة'}</button><button id="mtar-redo">أعد ترجمة الصفحة</button></div>
       <div class="row"><button id="mtar-clear">امسح الكاش</button></div>
-      <div class="hint">دوسة على «ع» = ترجم كل الصور اللي في الصفحة. انزل لآخر الفصل الأول عشان الصور تحمّل.</div>`;
+      <div class="hint">دوسة على «ع» = ترجم الفصل كله (الأداة بتنزل في الصفحة لوحدها عشان الصور تحمّل). ولو الفصل متترجم، الدوسة بتخفي/تظهر الترجمة.</div>`;
     (document.body || document.documentElement).appendChild(p);
     p.querySelector('#mtar-key').value = S.key;
     p.querySelector('#mtar-dia').value = S.dialect;
     p.querySelector('#mtar-model').value = S.model;
     p.querySelector('#mtar-sfx').checked = S.sfx;
+    p.querySelector('#mtar-q').value = S.quality;
+    const u = usage();
+    p.querySelector('#mtar-usage').textContent = 'طلبات النهارده: ' + u.n + (Object.keys(u.byModel).length ? '  (' + Object.entries(u.byModel).map(([m, n]) => m.replace('gemini-', '') + ': ' + n).join('، ') + ')' : '') + ' — الحصة بتتجدد حوالي 10 الصبح.';
     p.querySelector('#mtar-err').textContent = lastError;
     p.querySelector('#mtar-cur').textContent = modelList ? modelList[Math.min(modelIdx, modelList.length - 1)] : (S.model === 'auto' ? 'لسه' : S.model);
     p.querySelector('#mtar-save').onclick = () => {
@@ -651,6 +709,7 @@ Answer ONLY with JSON: {"images":[{"n":1,"items":[...]},{"n":2,"items":[...]}],"
       S.model = p.querySelector('#mtar-model').value;
       const sfxChanged = S.sfx !== p.querySelector('#mtar-sfx').checked;
       S.sfx = p.querySelector('#mtar-sfx').checked;
+      S.quality = p.querySelector('#mtar-q').value;
       modelList = null; modelIdx = 0; lastError = '';
       p.remove();
       if (S.key && overlays.size && (oldDia !== S.dialect || sfxChanged)) redo();
@@ -668,7 +727,7 @@ Answer ONLY with JSON: {"images":[{"n":1,"items":[...]},{"n":2,"items":[...]}],"
       if (dropCache && img.dataset.mtarKey) GM_deleteValue('c:' + img.dataset.mtarKey + '|' + S.dialect);
     }
     overlays.clear();
-    for (const img of document.images) seen.delete(img);
+    for (const img of document.images) { seen.delete(img); delete img.dataset.mtarDone; }
     queue.length = 0; sliceQueue.length = 0; pending = 0; recentLines.length = 0;
     translateAll();
   }
